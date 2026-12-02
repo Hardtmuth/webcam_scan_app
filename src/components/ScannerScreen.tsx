@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { jsPDF } from 'jspdf'
 import {
@@ -21,8 +21,6 @@ import { notifications } from '@mantine/notifications'
 import {
   IconAlertCircle,
   IconCamera,
-  IconChevronLeft,
-  IconChevronRight,
   IconCrop,
   IconFileTypePdf,
   IconPhoto,
@@ -47,9 +45,7 @@ interface ScannedPage {
   type: 'scan' | 'photo'
 }
 
-const A4_RATIO = 210 / 297
-const CAMERA_ROTATION_DEG = 90
-const PORTRAIT_STREAM_ROTATION_DEG = 180
+const A4_RATIO = 297 / 210
 
 type ScanFilter = 'color' | 'grayscale'
 
@@ -59,10 +55,7 @@ export function ScannerScreen() {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null)
-  const pagesScrollRef = useRef<HTMLDivElement | null>(null)
 
-  const [canScrollLeft, setCanScrollLeft] = useState(false)
-  const [canScrollRight, setCanScrollRight] = useState(false)
   const [isCapturing, setIsCapturing] = useState(false)
   const [pages, setPages] = useState<ScannedPage[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -73,9 +66,9 @@ export function ScannerScreen() {
   const [filter, setFilter] = useState<ScanFilter>('color')
   const lastPointsRef = useRef<number[] | null>(null)
 
-  const rotationDeg = isLandscapeStream ? CAMERA_ROTATION_DEG : PORTRAIT_STREAM_ROTATION_DEG
+  const rotationDeg = isLandscapeStream ? 0 : 90
   const rotationRad = (rotationDeg * Math.PI) / 180
-  const isQuarterTurn = isLandscapeStream && rotationDeg % 180 !== 0
+  const isQuarterTurn = rotationDeg % 180 !== 0
 
   const mediaStyle: CSSProperties = isQuarterTurn
     ? {
@@ -194,20 +187,21 @@ export function ScannerScreen() {
       const video = videoRef.current
       const overlayCanvas = overlayCanvasRef.current
       if (!video || !overlayCanvas || !window.cv) return
+      if (video.videoWidth < 2 || video.videoHeight < 2) return
 
       const cv = window.cv
       const DETECT_MAX = 640
-      const detectScale = Math.min(1, DETECT_MAX / Math.max(video.width, video.height))
-      const detectW = Math.max(1, Math.round(video.width * detectScale))
-      const detectH = Math.max(1, Math.round(video.height * detectScale))
-      const pointScaleX = video.width / detectW
-      const pointScaleY = video.height / detectH
+      const detectScale = Math.min(1, DETECT_MAX / Math.max(video.videoWidth, video.videoHeight))
+      const detectW = Math.max(1, Math.round(video.videoWidth * detectScale))
+      const detectH = Math.max(1, Math.round(video.videoHeight * detectScale))
+      const pointScaleX = video.videoWidth / detectW
+      const pointScaleY = video.videoHeight / detectH
 
       overlayCanvas.width = detectW
       overlayCanvas.height = detectH
 
       cap = new cv.VideoCapture(video)
-      src = new cv.Mat(video.height, video.width, cv.CV_8UC4)
+      src = new cv.Mat(video.videoHeight, video.videoWidth, cv.CV_8UC4)
       smallSrc = new cv.Mat(detectH, detectW, cv.CV_8UC4)
       dst = new cv.Mat(detectH, detectW, cv.CV_8UC1)
       contours = new cv.MatVector()
@@ -223,43 +217,53 @@ export function ScannerScreen() {
 
           const ksize = new cv.Size(5, 5)
           cv.GaussianBlur(dst, dst, ksize, 0, 0, cv.BORDER_DEFAULT)
-          cv.Canny(dst, dst, 75, 200, 3, false)
 
-          const M = cv.Mat.ones(3, 3, cv.CV_8U)
-          cv.dilate(
-            dst,
-            dst,
-            M,
-            new cv.Point(-1, -1),
-            1,
-            cv.BORDER_CONSTANT,
-            cv.morphologyDefaultBorderValue()
-          )
-          M.delete()
-
-          cv.findContours(dst, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE)
-
+          const frameArea = detectW * detectH
           let maxArea = 0
           let pageContour: any = null
-          const frameArea = detectW * detectH
 
-          for (let i = 0; i < contours.size(); ++i) {
-            const contour = contours.get(i)
-            const area = cv.contourArea(contour)
-            if (area > frameArea * 0.1) {
-              const peri = cv.arcLength(contour, true)
-              const approx = new cv.Mat()
-              cv.approxPolyDP(contour, approx, 0.02 * peri, true)
-              if (approx.rows === 4 && area > maxArea) {
-                maxArea = area
-                if (pageContour) pageContour.delete()
-                pageContour = approx
-              } else {
-                approx.delete()
+          const findQuad = (binary: any) => {
+            cv.findContours(binary, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE)
+            for (let i = 0; i < contours.size(); ++i) {
+              const contour = contours.get(i)
+              const area = cv.contourArea(contour)
+              if (area > frameArea * 0.08) {
+                const peri = cv.arcLength(contour, true)
+                for (const eps of [0.02, 0.03, 0.04]) {
+                  const approx = new cv.Mat()
+                  cv.approxPolyDP(contour, approx, eps * peri, true)
+                  if (approx.rows === 4 && cv.isContourConvex(approx)) {
+                    const a = cv.contourArea(approx)
+                    if (a > maxArea) {
+                      maxArea = a
+                      if (pageContour) pageContour.delete()
+                      pageContour = approx
+                      continue
+                    }
+                  }
+                  approx.delete()
+                }
               }
+              contour.delete()
             }
-            contour.delete()
           }
+
+          const canny = new cv.Mat()
+          cv.Canny(dst, canny, 50, 150, 3, false)
+          const kernel = cv.Mat.ones(3, 3, cv.CV_8U)
+          cv.dilate(canny, canny, kernel, new cv.Point(-1, -1), 2, cv.BORDER_CONSTANT, cv.morphologyDefaultBorderValue())
+          findQuad(canny)
+          canny.delete()
+
+          if (!pageContour) {
+            const thresh = new cv.Mat()
+            cv.adaptiveThreshold(dst, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 21, 5)
+            cv.dilate(thresh, thresh, kernel, new cv.Point(-1, -1), 1, cv.BORDER_CONSTANT, cv.morphologyDefaultBorderValue())
+            findQuad(thresh)
+            thresh.delete()
+          }
+
+          kernel.delete()
 
           const ctx = overlayCanvas.getContext('2d', { willReadFrequently: true })
           if (ctx) {
@@ -486,31 +490,7 @@ export function ScannerScreen() {
     setPages((prev) => prev.filter((p) => p.id !== id))
   }
 
-  const updateScrollButtons = useCallback(() => {
-    const el = pagesScrollRef.current
-    if (!el) {
-      setCanScrollLeft(false)
-      setCanScrollRight(false)
-      return
-    }
-    setCanScrollLeft(el.scrollLeft > 1)
-    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 1)
-  }, [])
 
-  const scrollPages = (direction: -1 | 1) => {
-    const el = pagesScrollRef.current
-    if (!el) return
-    el.scrollBy({ left: direction * el.clientWidth * 0.8, behavior: 'smooth' })
-  }
-
-  useEffect(() => {
-    updateScrollButtons()
-    const el = pagesScrollRef.current
-    if (!el) return
-    const observer = new ResizeObserver(updateScrollButtons)
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [pages.length, updateScrollButtons])
 
   const getRenderedPageCanvas = (page: ScannedPage): Promise<HTMLCanvasElement> => {
     return new Promise((resolve) => {
@@ -540,9 +520,11 @@ export function ScannerScreen() {
     try {
       const isScan = pages[0].type === 'scan'
       if (isScan) {
-        const pdf = new jsPDF('p', 'mm', 'a4')
+        const firstCanvas = await getRenderedPageCanvas(pages[0])
+        const landscape = firstCanvas.width > firstCanvas.height
+        const pdf = new jsPDF(landscape ? 'l' : 'p', 'mm', 'a4')
         for (let i = 0; i < pages.length; i++) {
-          const renderedCanvas = await getRenderedPageCanvas(pages[i])
+          const renderedCanvas = i === 0 ? firstCanvas : await getRenderedPageCanvas(pages[i])
           const imgData = renderedCanvas.toDataURL('image/png')
           if (i > 0) pdf.addPage()
           const pdfWidth = pdf.internal.pageSize.getWidth()
@@ -649,109 +631,94 @@ export function ScannerScreen() {
         </Alert>
       )}
 
-      <Paper withBorder radius="md" p="md">
-        <Stack gap="md">
-          <Box className="scanner-camera" aria-label={t('scanner.frameLabel')}>
-            {!isOpenCvReady && !opencvFailed ? (
-              <Center h="100%">
-                <Stack align="center" gap="xs">
-                  <Loader />
-                  <Text size="sm" c="dimmed">{t('scanner.opencvLoadingDescription')}</Text>
-                </Stack>
-              </Center>
-            ) : (
-              <>
-                <video ref={videoRef} autoPlay playsInline muted style={mediaStyle} />
-                <canvas ref={overlayCanvasRef} className="scanner-overlay" style={mediaStyle} />
-              </>
+      <div className="scanner-workspace">
+        <Paper withBorder radius="md" p="md">
+          <Stack gap="md">
+            <Box className="scanner-camera" aria-label={t('scanner.frameLabel')}>
+              {!isOpenCvReady && !opencvFailed ? (
+                <Center h="100%">
+                  <Stack align="center" gap="xs">
+                    <Loader />
+                    <Text size="sm" c="dimmed">{t('scanner.opencvLoadingDescription')}</Text>
+                  </Stack>
+                </Center>
+              ) : (
+                <>
+                  <video ref={videoRef} autoPlay playsInline muted style={mediaStyle} />
+                  <canvas ref={overlayCanvasRef} className="scanner-overlay" style={mediaStyle} />
+                </>
+              )}
+            </Box>
+
+            <Group justify="center">
+              <SegmentedControl
+                value={filter}
+                onChange={(value) => setFilter(value as ScanFilter)}
+                data={[
+                  { value: 'color', label: t('scanner.filterColor') },
+                  { value: 'grayscale', label: t('scanner.filterGrayscale') }
+                ]}
+              />
+            </Group>
+
+            <Group justify="center">
+              <Button
+                variant="light"
+                leftSection={<IconCamera size={18} />}
+                onClick={takeNormalPhoto}
+                disabled={!isOpenCvReady}
+              >
+                {t('scanner.capturePhoto')}
+              </Button>
+              <Button
+                leftSection={<IconCrop size={18} />}
+                onClick={takeCroppedPhoto}
+                disabled={!isOpenCvReady || !hasDocumentInFrame || isCapturing}
+                loading={isCapturing}
+              >
+                {t('scanner.scanDocument')}
+              </Button>
+            </Group>
+
+            {!hasDocumentInFrame && isOpenCvReady && !error && (
+              <Text size="sm" c="dimmed" ta="center">{t('scanner.noDocument')}</Text>
             )}
-          </Box>
+          </Stack>
+        </Paper>
 
-          <Group justify="center">
-            <SegmentedControl
-              value={filter}
-              onChange={(value) => setFilter(value as ScanFilter)}
-              data={[
-                { value: 'color', label: t('scanner.filterColor') },
-                { value: 'grayscale', label: t('scanner.filterGrayscale') }
-              ]}
-            />
-          </Group>
-
-          <Group justify="center">
-            <Button
-              variant="light"
-              leftSection={<IconCamera size={18} />}
-              onClick={takeNormalPhoto}
-              disabled={!isOpenCvReady}
-            >
-              {t('scanner.capturePhoto')}
-            </Button>
-            <Button
-              leftSection={<IconCrop size={18} />}
-              onClick={takeCroppedPhoto}
-              disabled={!isOpenCvReady || !hasDocumentInFrame || isCapturing}
-              loading={isCapturing}
-            >
-              {t('scanner.scanDocument')}
-            </Button>
-          </Group>
-
-          {!hasDocumentInFrame && isOpenCvReady && !error && (
-            <Text size="sm" c="dimmed" ta="center">{t('scanner.noDocument')}</Text>
-          )}
-        </Stack>
-      </Paper>
-
-      <Paper withBorder radius="md" p="md">
-        <Stack gap="sm">
-          <Group justify="space-between">
-            <Group gap="xs">
-              <Title order={4}>{t('scanner.capturedTitle')}</Title>
-              <Badge variant="light">{pages.length}</Badge>
+        <Paper withBorder radius="md" p="md" style={{ minHeight: 0 }}>
+          <Stack gap="sm" h="100%">
+            <Group justify="space-between">
+              <Group gap="xs">
+                <Title order={4}>{t('scanner.capturedTitle')}</Title>
+                <Badge variant="light">{pages.length}</Badge>
+              </Group>
+              <Group gap="xs">
+                <Button
+                  variant="light"
+                  size="xs"
+                  leftSection={<SaveIcon size={16} />}
+                  onClick={savePages}
+                  disabled={pages.length === 0}
+                >
+                  {saveLabel}
+                </Button>
+                <Button
+                  variant="light"
+                  size="xs"
+                  leftSection={<IconPrinter size={16} />}
+                  onClick={printPages}
+                  disabled={pages.length === 0}
+                >
+                  {t('scanner.print')}
+                </Button>
+              </Group>
             </Group>
-            <Group gap="xs">
-              <Button
-                variant="light"
-                size="xs"
-                leftSection={<SaveIcon size={16} />}
-                onClick={savePages}
-                disabled={pages.length === 0}
-              >
-                {saveLabel}
-              </Button>
-              <Button
-                variant="light"
-                size="xs"
-                leftSection={<IconPrinter size={16} />}
-                onClick={printPages}
-                disabled={pages.length === 0}
-              >
-                {t('scanner.print')}
-              </Button>
-            </Group>
-          </Group>
 
-          {pages.length === 0 ? (
-            <Text c="dimmed" size="sm">{t('scanner.capturedEmpty')}</Text>
-          ) : (
-            <Group gap="xs" wrap="nowrap" align="stretch">
-              <ActionIcon
-                variant="subtle"
-                size="lg"
-                onClick={() => scrollPages(-1)}
-                disabled={!canScrollLeft}
-                aria-label={t('scanner.scrollLeft')}
-              >
-                <IconChevronLeft />
-              </ActionIcon>
-
-              <div
-                ref={pagesScrollRef}
-                className="scanner-pages"
-                onScroll={updateScrollButtons}
-                style={{ flex: 1 }}
-              >
+            {pages.length === 0 ? (
+              <Text c="dimmed" size="sm">{t('scanner.capturedEmpty')}</Text>
+            ) : (
+              <div className="scanner-pages">
                 {pages.map((page, index) => (
                   <div key={page.id} className="scanner-page">
                     <div className="scanner-page-preview">
@@ -777,20 +744,10 @@ export function ScannerScreen() {
                   </div>
                 ))}
               </div>
-
-              <ActionIcon
-                variant="subtle"
-                size="lg"
-                onClick={() => scrollPages(1)}
-                disabled={!canScrollRight}
-                aria-label={t('scanner.scrollRight')}
-              >
-                <IconChevronRight />
-              </ActionIcon>
-            </Group>
-          )}
-        </Stack>
-      </Paper>
+            )}
+          </Stack>
+        </Paper>
+      </div>
 
       <canvas ref={canvasRef} className="hidden-canvas" />
     </Stack>

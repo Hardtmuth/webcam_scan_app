@@ -154,7 +154,7 @@ function buildPrintHtml(images: string[], title: string): string {
   return `<!doctype html><html><head><meta charset="UTF-8"><title>${escapeHtml(
     title
   )}</title><style>
-    @page { size: A4; margin: 10mm; }
+    @page { size: A4 landscape; margin: 10mm; }
     html, body { margin: 0; padding: 0; background: #fff; }
     .page { page-break-after: always; display: flex; align-items: center; justify-content: center; min-height: calc(100vh - 20mm); }
     .page:last-child { page-break-after: auto; }
